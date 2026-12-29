@@ -1,3 +1,5 @@
+import Clutter from 'gi://Clutter';
+import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
 import St from 'gi://St';
@@ -5,6 +7,7 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import {ensureActorVisibleInScrollView} from 'resource:///org/gnome/shell/misc/animationUtils.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const TEXT_VBOXAPP = 'VirtualBox applet';
@@ -13,6 +16,40 @@ const ICON_SIZE    = 22;
 const DEBUG        = false;
 
 const SETTING_SORT = 'sort';
+
+class ScrollableMenuSection extends PopupMenu.PopupMenuSection
+{
+    constructor()
+    {
+        super();
+
+        this.scrollView = new St.ScrollView( {
+            overlay_scrollbars: true,
+            hscrollbar_policy: St.PolicyType.NEVER,
+            vscrollbar_policy: St.PolicyType.AUTOMATIC,
+            enable_mouse_scrolling: true,
+            x_expand: true,
+        } );
+
+        if ( typeof this.scrollView.set_child === 'function' ) {
+            this.scrollView.set_child( this.box );
+        }
+        else {
+            this.scrollView.add_actor( this.box );
+        }
+
+        this.actor = this.scrollView;
+        this.actor._delegate = this;
+    }
+
+    resetScroll() {
+        let adjustment = this.scrollView.vadjustment
+            ?? this.scrollView.vscroll?.adjustment;
+        if ( adjustment ) {
+            adjustment.value = 0;
+        }
+    }
+}
 
 class VBoxAppletBtn extends PanelMenu.Button
 {
@@ -29,24 +66,87 @@ class VBoxAppletBtn extends PanelMenu.Button
         this._cancellable = new Gio.Cancellable();
         this._populateCancellable = null;
         this._markRunningCancellable = null;
+        this._focusIdleId = null;
         this._populated = false;
         this._menuitems = [];
+        this._noMatchItem = null;
 
         let gicon = Gio.icon_new_for_string( path + '/icons/vbox-symbolic.svg' );
         let icon = new St.Icon( { gicon: gicon, icon_size: ICON_SIZE } );
         this.add_child( icon );
 
-        this._tmpItem = new PopupMenu.PopupMenuItem( '...' );
-        this.menu.addMenuItem( this._tmpItem );
+        this._buildMenuLayout();
 
-        this.menu.actor.connect( 'notify::visible', this._onVisibilityChanged.bind(this) );
+        this.menu.connect( 'open-state-changed', ( _menu, isOpen ) => this._onOpenStateChanged( isOpen ) );
         this.connect( 'destroy', this._cleanup.bind(this) );
 
         this._populateMenu();
     }
 
+    _buildMenuLayout()
+    {
+        this._searchClearIcon = new St.Icon( {
+            icon_name: 'edit-clear-symbolic',
+            style_class: 'popup-menu-icon',
+            visible: false,
+        } );
+
+        this._searchEntry = new St.Entry( {
+            style_class: 'search-entry',
+            hint_text: 'Search...',
+            track_hover: true,
+            can_focus: true,
+            x_expand: true,
+            primary_icon: new St.Icon( {
+                icon_name: 'edit-find-symbolic',
+                style_class: 'popup-menu-icon',
+            } ),
+            secondary_icon: this._searchClearIcon,
+        } );
+
+        this._searchEntry.clutter_text.connect( 'text-changed', () => this._onSearchChanged() );
+        this._searchEntry.clutter_text.connect( 'key-press-event', ( _actor, event ) => this._onSearchKeyPress( event ) );
+        this._searchEntry.connect( 'secondary-icon-clicked', () => {
+            this._searchEntry.set_text( '' );
+            this._searchEntry.grab_key_focus();
+        } );
+
+        this._searchItem = new PopupMenu.PopupBaseMenuItem( {
+            reactive: false,
+            can_focus: false,
+        } );
+        this._searchItem.remove_style_class_name( 'popup-inactive-menu-item' );
+        this._searchItem.add_child( this._searchEntry );
+        this._searchItem.visible = false;
+        this.menu.addMenuItem( this._searchItem );
+
+        this._vmSection = new ScrollableMenuSection();
+        this._vmSection.addMenuItem( new PopupMenu.PopupMenuItem( '...', { reactive: false, can_focus: false } ) );
+        this.menu.addMenuItem( this._vmSection );
+
+        this.menu.addMenuItem( new PopupMenu.PopupSeparatorMenuItem() );
+
+        let menuitemRefresh = new PopupMenu.PopupMenuItem( 'Refresh' );
+        menuitemRefresh.connect( 'activate', () => this._populateMenu() );
+        this.menu.addMenuItem( menuitemRefresh );
+
+        let sort = this._settings.get_boolean( SETTING_SORT );
+        this._sortItem = new PopupMenu.PopupSwitchMenuItem( 'Sort', sort );
+        this._sortItem.connect( 'toggled', ( _item, state ) => this._toggleSort( state ) );
+        this.menu.addMenuItem( this._sortItem );
+
+        let menuitemStartVBox = new PopupMenu.PopupMenuItem( 'VirtualBox...' );
+        menuitemStartVBox.connect( 'activate', () => this._startVbox() );
+        this.menu.addMenuItem( menuitemStartVBox );
+    }
+
     _cleanup() {
         this._destroyed = true;
+
+        if ( this._focusIdleId ) {
+            GLib.Source.remove( this._focusIdleId );
+            this._focusIdleId = null;
+        }
 
         this._cancellable?.cancel();
         this._cancellable = null;
@@ -58,7 +158,109 @@ class VBoxAppletBtn extends PanelMenu.Button
         this._markRunningCancellable = null;
 
         this._menuitems = [];
+        this._noMatchItem = null;
         this._settings = null;
+    }
+
+    _updateScrollMaxHeight() {
+        let monitor = Main.layoutManager.findMonitorForActor( this )
+            ?? Main.layoutManager.primaryMonitor;
+        if ( !monitor ) {
+            return;
+        }
+
+        let scaleFactor = St.ThemeContext.get_for_stage( global.stage ).scale_factor || 1;
+        let maxHeight = Math.max( 200, Math.floor( ( monitor.height / scaleFactor ) * 0.6 ) );
+        this._vmSection.scrollView.set_style( `max-height: ${maxHeight}px;` );
+    }
+
+    _onOpenStateChanged( isOpen ) {
+        if ( this._destroyed ) {
+            return;
+        }
+
+        if ( isOpen ) {
+            this._updateScrollMaxHeight();
+
+            if ( this._populated ) {
+                this._markRunning();
+            }
+
+            if ( this._focusIdleId ) {
+                GLib.Source.remove( this._focusIdleId );
+                this._focusIdleId = null;
+            }
+            if ( this._searchItem.visible ) {
+                this._focusIdleId = GLib.idle_add( GLib.PRIORITY_DEFAULT_IDLE, () => {
+                    this._focusIdleId = null;
+                    if ( !this._destroyed && this.menu.isOpen && this._searchItem.visible ) {
+                        this._searchEntry.grab_key_focus();
+                    }
+                    return GLib.SOURCE_REMOVE;
+                } );
+            }
+        }
+        else {
+            if ( this._focusIdleId ) {
+                GLib.Source.remove( this._focusIdleId );
+                this._focusIdleId = null;
+            }
+            if ( this._searchEntry.get_text() !== '' ) {
+                this._searchEntry.set_text( '' );
+            }
+            this._vmSection.resetScroll();
+        }
+    }
+
+    _onSearchChanged() {
+        let hasText = this._searchEntry.get_text().length > 0;
+        this._searchClearIcon.visible = hasText;
+        this._filterVMs();
+    }
+
+    _onSearchKeyPress( event ) {
+        let symbol = event.get_key_symbol();
+
+        if ( symbol === Clutter.KEY_Return || symbol === Clutter.KEY_KP_Enter ) {
+            let firstVisible = this._menuitems.find( item => item.visible );
+            if ( firstVisible ) {
+                firstVisible.activate( event );
+                return Clutter.EVENT_STOP;
+            }
+        }
+        else if ( symbol === Clutter.KEY_Down ) {
+            let firstVisible = this._menuitems.find( item => item.visible );
+            if ( firstVisible ) {
+                firstVisible.grab_key_focus();
+                return Clutter.EVENT_STOP;
+            }
+        }
+        else if ( symbol === Clutter.KEY_Escape && this._searchEntry.get_text() !== '' ) {
+            this._searchEntry.set_text( '' );
+            return Clutter.EVENT_STOP;
+        }
+
+        return Clutter.EVENT_PROPAGATE;
+    }
+
+    _filterVMs() {
+        let query = this._searchEntry.get_text().trim().toLowerCase();
+        let visibleCount = 0;
+
+        for ( let i = 0; i < this._menuitems.length; i++ ) {
+            let item = this._menuitems[i];
+            let match = query === '' || item._vmname.toLowerCase().includes( query );
+            item.visible = match;
+            if ( match ) {
+                visibleCount++;
+            }
+        }
+
+        if ( this._noMatchItem ) {
+            this._noMatchItem.visible = this._menuitems.length > 0 && visibleCount === 0;
+        }
+
+        this._vmSection.resetScroll();
     }
 
     _isCancelledError( err ) {
@@ -211,7 +413,7 @@ class VBoxAppletBtn extends PanelMenu.Button
         }
 
         this._menuitems = [];
-        this.menu.removeAll();
+        this._vmSection.removeAll();
 
         let machines = this._parseVMList( vms );
 
@@ -224,29 +426,32 @@ class VBoxAppletBtn extends PanelMenu.Button
 
                 let menuitem = new PopupMenu.PopupMenuItem( name );
                 menuitem._vmid = id;
+                menuitem._vmname = name;
                 menuitem.connect( 'activate', () => this._startVM( name, id ) );
-                this.menu.addMenuItem( menuitem );
+                menuitem.connect( 'key-focus-in', () => {
+                    ensureActorVisibleInScrollView( this._vmSection.scrollView, menuitem );
+                } );
+                this._vmSection.addMenuItem( menuitem );
                 this._menuitems.push( menuitem );
             }
         }
 
-        this.menu.addMenuItem( new PopupMenu.PopupSeparatorMenuItem() );
+        this._noMatchItem = new PopupMenu.PopupMenuItem( 'No matching VMs', {
+            reactive: false,
+            can_focus: false,
+        } );
+        this._noMatchItem.visible = false;
+        this._vmSection.addMenuItem( this._noMatchItem );
 
-        let menuitemRefresh = new PopupMenu.PopupMenuItem( 'Refresh' );
-        menuitemRefresh.connect( 'activate', () => this._populateMenu() );
-        this.menu.addMenuItem( menuitemRefresh );
-
-        let menuitemSort = new PopupMenu.PopupSwitchMenuItem( 'Sort', sort );
-        menuitemSort.connect( 'toggled', ( _item, state ) => this._toggleSort( state ) );
-        this.menu.addMenuItem( menuitemSort );
-
-        let menuitemStartVBox = new PopupMenu.PopupMenuItem( 'VirtualBox...' );
-        menuitemStartVBox.connect( 'activate', () => this._startVbox() );
-        this.menu.addMenuItem( menuitemStartVBox );
+        this._searchItem.visible = machines.length > 0;
+        this._sortItem.setToggleState( sort );
+        this._filterVMs();
 
         this._populated = true;
 
-        this._onVisibilityChanged();
+        if ( this.menu.isOpen ) {
+            this._markRunning();
+        }
     }
 
     _log( text ) {
@@ -264,12 +469,6 @@ class VBoxAppletBtn extends PanelMenu.Button
     {
         let vms = await this._execCommand( ['vboxmanage', 'list', 'runningvms'], cancellable );
         return this._parseVMList( vms );
-    }
-
-    _onVisibilityChanged() {
-        if ( !this._destroyed && this.menu.actor.visible && this._populated ) {
-            this._markRunning();
-        }
     }
 
     async _markRunning() {
@@ -316,17 +515,42 @@ class VBoxAppletBtn extends PanelMenu.Button
         return false;
     }
 
+    _matchesVMTitle( title, name ) {
+        if ( !title || !title.startsWith( name ) ) {
+            return false;
+        }
+        let rest = title.slice( name.length );
+        return /^(\s*:\s*\d+)?\s*(\[|-\s*Oracle\b)/i.test( rest );
+    }
+
     _activateWindow( name )
     {
-        let a = global.get_window_actors();
-        for ( let i = 0; i < a.length; i++ )
+        let actors = global.get_window_actors();
+        for ( let i = 0; i < actors.length; i++ )
         {
-            let mw = a[i].metaWindow;
-            let title = mw.get_title();
+            let mw = actors[i]?.metaWindow;
+            if ( !mw ) {
+                continue;
+            }
 
-            if ( title && title.startsWith( name ) && title.toLowerCase().includes('virtualbox') ) {
+            let title = mw.get_title();
+            if ( !title ) {
+                continue;
+            }
+
+            let wmClass = ( mw.get_wm_class() || '' ).toLowerCase();
+            if ( wmClass === 'virtualbox manager' ) {
+                continue;
+            }
+
+            let isVBoxWindow = wmClass
+                ? wmClass.includes( 'virtualbox' )
+                : title.toLowerCase().includes( 'virtualbox' );
+
+            if ( isVBoxWindow && this._matchesVMTitle( title, name ) ) {
                 this._log( 'activate window: ' + title );
-                mw.activate( global.get_current_time() );
+                Main.activateWindow( mw );
+                return;
             }
         }
     }
