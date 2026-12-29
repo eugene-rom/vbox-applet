@@ -12,7 +12,6 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const TEXT_VBOXAPP = 'VirtualBox applet';
 const TEXT_LOGID   = 'vbox-applet';
-const ICON_SIZE    = 22;
 const DEBUG        = false;
 
 const SETTING_SORT = 'sort';
@@ -72,7 +71,7 @@ class VBoxAppletBtn extends PanelMenu.Button
         this._noMatchItem = null;
 
         let gicon = Gio.icon_new_for_string( path + '/icons/vbox-symbolic.svg' );
-        let icon = new St.Icon( { gicon: gicon, icon_size: ICON_SIZE } );
+        let icon = new St.Icon( { gicon: gicon, style_class: 'system-status-icon' } );
         this.add_child( icon );
 
         this._buildMenuLayout();
