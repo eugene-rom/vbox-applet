@@ -4,13 +4,23 @@
    <img src="/media/get-on-ego.svg" height="100px"/>
 </a>
 
+GNOME Shell extension providing a panel menu to start VirtualBox virtual machines and switch between running VMs.
 
-Gnome Shell VirtualBox applet provide menu to run VirtualBox machines and switch between running VMs.
+## Features
 
-VM list populated after few seconds after extension is activated, to not slow down screen unlock.
-(Gnome Shell deactivates all extensions on screen lock and activates on unlock).
+- Lists VirtualBox VMs asynchronously without blocking GNOME Shell.
+- Scrollable VM list for large numbers of virtual machines.
+- Marks currently running VMs with a dot in the menu and activates their window on click.
+- **Options** submenu:
+  - **Sort** — sort VMs alphabetically.
+  - **Search** — show a filter input at the top of the menu with keyboard navigation (`Enter`, `Down`, `Esc`).
+  - **Running count** — display a superscript badge with the number of running VMs next to the panel icon (updated on window events without background polling).
 
-Applet checks if machines is running and mark items with dot shortly after popup becomes visible.
+## Build
+
+```bash
+make        # build unpacked extension in build/
+make zip    # create distributable .shell-extension.zip via gnome-extensions pack
+```
 
 ![screenshot](screenshot.png?raw=true)
-

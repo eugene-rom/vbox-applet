@@ -10,7 +10,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {ensureActorVisibleInScrollView} from 'resource:///org/gnome/shell/misc/animationUtils.js';
-import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import {Extension, gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const TEXT_VBOXAPP = 'VirtualBox applet';
 const TEXT_LOGID   = 'vbox-applet';
@@ -19,6 +19,9 @@ const DEBUG        = false;
 const SETTING_SORT               = 'sort';
 const SETTING_SHOW_SEARCH        = 'show-search';
 const SETTING_SHOW_RUNNING_COUNT = 'show-running-count';
+
+const VM_LINE_REGEX     = /^"(.+)" \{([0-9a-f-]+)\}$/i;
+const INACCESSIBLE_NAME = '<inaccessible>';
 
 class ScrollableMenuSection extends PopupMenu.PopupMenuSection
 {
@@ -116,7 +119,7 @@ class VBoxAppletBtn extends PanelMenu.Button
 
         this._searchEntry = new St.Entry( {
             style_class: 'search-entry',
-            hint_text: 'Search...',
+            hint_text: _( 'Search...' ),
             track_hover: true,
             can_focus: true,
             x_expand: true,
@@ -144,35 +147,35 @@ class VBoxAppletBtn extends PanelMenu.Button
         this.menu.addMenuItem( this._searchItem );
 
         this._vmSection = new ScrollableMenuSection();
-        this._vmSection.addMenuItem( new PopupMenu.PopupMenuItem( '...', { reactive: false, can_focus: false } ) );
+        this._vmSection.addMenuItem( new PopupMenu.PopupMenuItem( _( 'Loading...' ), { reactive: false, can_focus: false } ) );
         this.menu.addMenuItem( this._vmSection );
 
         this.menu.addMenuItem( new PopupMenu.PopupSeparatorMenuItem() );
 
-        let menuitemRefresh = new PopupMenu.PopupMenuItem( 'Refresh' );
+        let menuitemRefresh = new PopupMenu.PopupMenuItem( _( 'Refresh' ) );
         menuitemRefresh.connect( 'activate', () => this._populateMenu() );
         this.menu.addMenuItem( menuitemRefresh );
 
-        let optionsSubMenu = new PopupMenu.PopupSubMenuMenuItem( 'Options' );
+        let optionsSubMenu = new PopupMenu.PopupSubMenuMenuItem( _( 'Options' ) );
 
         let sort = this._settings.get_boolean( SETTING_SORT );
-        this._sortItem = new PopupMenu.PopupSwitchMenuItem( 'Sort', sort );
+        this._sortItem = new PopupMenu.PopupSwitchMenuItem( _( 'Sort' ), sort );
         this._sortItem.connect( 'toggled', ( _item, state ) => this._toggleSort( state ) );
         optionsSubMenu.menu.addMenuItem( this._sortItem );
 
         let showSearch = this._settings.get_boolean( SETTING_SHOW_SEARCH );
-        this._searchToggleItem = new PopupMenu.PopupSwitchMenuItem( 'Search', showSearch );
+        this._searchToggleItem = new PopupMenu.PopupSwitchMenuItem( _( 'Search' ), showSearch );
         this._searchToggleItem.connect( 'toggled', ( _item, state ) => this._toggleSearch( state ) );
         optionsSubMenu.menu.addMenuItem( this._searchToggleItem );
 
         let showRunningCount = this._settings.get_boolean( SETTING_SHOW_RUNNING_COUNT );
-        this._runningCountToggleItem = new PopupMenu.PopupSwitchMenuItem( 'Running count', showRunningCount );
+        this._runningCountToggleItem = new PopupMenu.PopupSwitchMenuItem( _( 'Running count' ), showRunningCount );
         this._runningCountToggleItem.connect( 'toggled', ( _item, state ) => this._toggleRunningCount( state ) );
         optionsSubMenu.menu.addMenuItem( this._runningCountToggleItem );
 
         this.menu.addMenuItem( optionsSubMenu );
 
-        let menuitemStartVBox = new PopupMenu.PopupMenuItem( 'VirtualBox...' );
+        let menuitemStartVBox = new PopupMenu.PopupMenuItem( _( 'VirtualBox...' ) );
         menuitemStartVBox.connect( 'activate', () => this._startVbox() );
         this.menu.addMenuItem( menuitemStartVBox );
     }
@@ -417,14 +420,14 @@ class VBoxAppletBtn extends PanelMenu.Button
         let symbol = event.get_key_symbol();
 
         if ( symbol === Clutter.KEY_Return || symbol === Clutter.KEY_KP_Enter ) {
-            let firstVisible = this._menuitems.find( item => item.visible );
+            let firstVisible = this._menuitems.find( item => item.visible && !item._inaccessible );
             if ( firstVisible ) {
                 firstVisible.activate( event );
                 return Clutter.EVENT_STOP;
             }
         }
         else if ( symbol === Clutter.KEY_Down ) {
-            let firstVisible = this._menuitems.find( item => item.visible );
+            let firstVisible = this._menuitems.find( item => item.visible && !item._inaccessible );
             if ( firstVisible ) {
                 firstVisible.grab_key_focus();
                 return Clutter.EVENT_STOP;
@@ -443,7 +446,8 @@ class VBoxAppletBtn extends PanelMenu.Button
         let query = this._searchEntry.get_text().trim().toLowerCase();
         let visibleCount = 0;
 
-        for ( let i = 0; i < this._menuitems.length; i++ ) {
+        for ( let i = 0; i < this._menuitems.length; i++ )
+        {
             let item = this._menuitems[i];
             let match = query === '' || item._vmname.toLowerCase().includes( query );
             item.visible = match;
@@ -525,7 +529,8 @@ class VBoxAppletBtn extends PanelMenu.Button
 
     async _startVM( name, id )
     {
-        try {
+        try
+        {
             if ( await this._isVMRunning( id ) ) {
                 if ( !this._destroyed ) {
                     this._activateWindow( name );
@@ -573,26 +578,45 @@ class VBoxAppletBtn extends PanelMenu.Button
     _parseVMList( vms )
     {
         let res = [];
-        if ( vms.length !== 0 )
+        if ( !vms ) {
+            return res;
+        }
+
+        let lines = vms.toString().split( /\r?\n/ );
+        for ( let i = 0; i < lines.length; i++ )
         {
-            let machines = vms.toString().split('\n');
-            for ( let i = 0; i < machines.length; i++ )
-            {
-                let machine = machines[i];
-                if ( machine === '' ) {
-                    continue;
-                }
-
-                let info = machine.split('" {');
-                let name = info[0].replace('"', '');
-                let id = info[1].replace('}', '');
-
-                this._log( 'Machine name: ' + name + ', ID: ' + id );
-
-                res.push( { name:name, id:id } );
+            let line = lines[i].trim();
+            if ( line === '' ) {
+                continue;
             }
+
+            let match = VM_LINE_REGEX.exec( line );
+            if ( !match ) {
+                this._log( 'Skip unparsed line: ' + line );
+                continue;
+            }
+
+            let name = match[1];
+            let id = match[2];
+            let inaccessible = name === INACCESSIBLE_NAME;
+
+            this._log( 'Machine name: ' + name + ', ID: ' + id );
+
+            res.push( { name: name, id: id, inaccessible: inaccessible } );
         }
         return res;
+    }
+
+    _showStatusMessage( text )
+    {
+        this._menuitems = [];
+        this._noMatchItem = null;
+        this._vmSection.removeAll();
+        this._vmSection.addMenuItem( new PopupMenu.PopupMenuItem( text, {
+            reactive: false,
+            can_focus: false
+        } ) );
+        this._updateSearchVisibility();
     }
 
     async _populateMenu()
@@ -614,9 +638,20 @@ class VBoxAppletBtn extends PanelMenu.Button
         try {
             vms = await this._execCommand( argv, cancellable );
         }
-        catch ( err ) {
-            if ( !this._isCancelledError( err ) ) {
+        catch ( err )
+        {
+            if ( !this._isCancelledError( err ) )
+            {
                 this._log( err );
+                let notFound = Boolean(
+                    err?.matches?.( GLib.SpawnError, GLib.SpawnError.NOENT )
+                    || err?.matches?.( Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND )
+                );
+                this._showStatusMessage( notFound
+                    ? _( 'VirtualBox not found' )
+                    : _( 'Failed to load virtual machines' )
+                );
+                this._updateRunningCount( 0 );
                 Main.notifyError( TEXT_VBOXAPP, err.message );
             }
             return;
@@ -642,25 +677,40 @@ class VBoxAppletBtn extends PanelMenu.Button
             {
                 let name = machines[i].name;
                 let id = machines[i].id;
+                let inaccessible = machines[i].inaccessible;
 
-                let menuitem = new PopupMenu.PopupMenuItem( name );
+                let menuitem = inaccessible
+                    ? new PopupMenu.PopupMenuItem( name, { reactive: false, can_focus: false } )
+                    : new PopupMenu.PopupMenuItem( name );
                 menuitem._vmid = id;
                 menuitem._vmname = name;
-                menuitem.connect( 'activate', () => this._startVM( name, id ) );
-                menuitem.connect( 'key-focus-in', () => {
-                    ensureActorVisibleInScrollView( this._vmSection.scrollView, menuitem );
-                } );
+                menuitem._inaccessible = inaccessible;
+
+                if ( !inaccessible ) {
+                    menuitem.connect( 'activate', () => this._startVM( name, id ) );
+                    menuitem.connect( 'key-focus-in', () => {
+                        ensureActorVisibleInScrollView( this._vmSection.scrollView, menuitem );
+                    } );
+                }
+
                 this._vmSection.addMenuItem( menuitem );
                 this._menuitems.push( menuitem );
             }
-        }
 
-        this._noMatchItem = new PopupMenu.PopupMenuItem( 'No matching VMs', {
-            reactive: false,
-            can_focus: false
-        } );
-        this._noMatchItem.visible = false;
-        this._vmSection.addMenuItem( this._noMatchItem );
+            this._noMatchItem = new PopupMenu.PopupMenuItem( _( 'No matching VMs' ), {
+                reactive: false,
+                can_focus: false
+            } );
+            this._noMatchItem.visible = false;
+            this._vmSection.addMenuItem( this._noMatchItem );
+        }
+        else {
+            this._noMatchItem = null;
+            this._vmSection.addMenuItem( new PopupMenu.PopupMenuItem( _( 'No virtual machines' ), {
+                reactive: false,
+                can_focus: false
+            } ) );
+        }
 
         this._updateSearchVisibility();
         this._sortItem.setToggleState( sort );
@@ -677,18 +727,18 @@ class VBoxAppletBtn extends PanelMenu.Button
 
     _log( text ) {
         if ( DEBUG ) {
-            global.log( TEXT_LOGID, text );
+            console.debug( TEXT_LOGID, text );
         }
     }
 
     async _isVMRunning( id ) {
-        let machines = await this._getRunningVMs();
-        return this._searchInVMs( machines, id );
+        let runningIds = await this._getRunningVMIds();
+        return runningIds.has( id );
     }
 
-    async _getRunningVMs( cancellable = this._cancellable ) {
+    async _getRunningVMIds( cancellable = this._cancellable ) {
         let vms = await this._execCommand( ['vboxmanage', 'list', 'runningvms'], cancellable );
-        return this._parseVMList( vms );
+        return new Set( this._parseVMList( vms ).map( m => m.id ) );
     }
 
     async _markRunning()
@@ -701,9 +751,9 @@ class VBoxAppletBtn extends PanelMenu.Button
         let cancellable = new Gio.Cancellable();
         this._markRunningCancellable = cancellable;
 
-        let machines;
+        let runningIds;
         try {
-            machines = await this._getRunningVMs( cancellable );
+            runningIds = await this._getRunningVMIds( cancellable );
         }
         catch ( err ) {
             if ( !this._isCancelledError( err ) ) {
@@ -721,22 +771,17 @@ class VBoxAppletBtn extends PanelMenu.Button
             return;
         }
 
-        this._updateRunningCount( machines.length );
+        this._updateRunningCount( runningIds.size );
 
-        for ( let i = 0; i < this._menuitems.length; i++ ) {
-            let running = this._searchInVMs( machines, this._menuitems[i]._vmid );
-            this._menuitems[i].setOrnament( running ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE );
-        }
-    }
-
-    _searchInVMs( machines, id )
-    {
-        for ( let i = 0; i < machines.length; i++ ) {
-            if ( machines[i].id === id ) {
-                return true;
+        for ( let i = 0; i < this._menuitems.length; i++ )
+        {
+            let item = this._menuitems[i];
+            if ( item._inaccessible ) {
+                continue;
             }
+            let running = runningIds.has( item._vmid );
+            item.setOrnament( running ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE );
         }
-        return false;
     }
 
     _isVBoxVMWindow( mw )
@@ -791,7 +836,7 @@ export default class VBoxApplet extends Extension
 {
     enable() {
         this._vboxapplet = new VBoxAppletBtn( this.path, this.getSettings() );
-        Main.panel.addToStatusArea( TEXT_VBOXAPP, this._vboxapplet );
+        Main.panel.addToStatusArea( this.uuid, this._vboxapplet );
     }
 
     disable() {

@@ -1,0 +1,64 @@
+# Russian translations for PACKAGE package
+# Английские переводы для пакета PACKAGE.
+# Copyright (C) 2026 THE PACKAGE'S COPYRIGHT HOLDER
+# This file is distributed under the same license as the PACKAGE package.
+# eugene <eros2@inbox.ru>, 2026.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: PACKAGE VERSION\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-30 12:22+0200\n"
+"PO-Revision-Date: 2026-12-30 12:34+0200\n"
+"Last-Translator: eugene <eros2@inbox.ru>\n"
+"Language-Team: Russian <gnu@d07.ru>\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && "
+"n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+#: src/extension.js:122
+msgid "Search..."
+msgstr "Поиск..."
+
+#: src/extension.js:150
+msgid "Loading..."
+msgstr "Загрузка..."
+
+#: src/extension.js:155
+msgid "Refresh"
+msgstr "Обновить"
+
+#: src/extension.js:159
+msgid "Options"
+msgstr "Опции"
+
+#: src/extension.js:162
+msgid "Sort"
+msgstr "Сортировка"
+
+#: src/extension.js:167
+msgid "Search"
+msgstr "Поиск"
+
+#: src/extension.js:172
+msgid "Running count"
+msgstr "Кол-во запущенных"
+
+#: src/extension.js:651
+msgid "VirtualBox not found"
+msgstr "VirtualBox не найден"
+
+#: src/extension.js:652
+msgid "Failed to load virtual machines"
+msgstr "Не могу загрузить список ВМ"
+
+#: src/extension.js:700
+msgid "No matching VMs"
+msgstr "Не найдено"
+
+#: src/extension.js:709
+msgid "No virtual machines"
+msgstr "Нет ВМ"
