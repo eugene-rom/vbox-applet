@@ -6,5 +6,15 @@
       <summary>Sort VMs list by name</summary>
       <description>Sort VMs list by name</description>
     </key>
+    <key name="show-search" type="b">
+      <default>false</default>
+      <summary>Show search field</summary>
+      <description>Show search field in menu to filter VMs list</description>
+    </key>
+    <key name="show-running-count" type="b">
+      <default>false</default>
+      <summary>Show running VMs count</summary>
+      <description>Show the number of running VMs next to the panel icon</description>
+    </key>
   </schema>
 </schemalist>
