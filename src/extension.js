@@ -1,3 +1,5 @@
+/* global global */
+
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -27,7 +29,7 @@ class ScrollableMenuSection extends PopupMenu.PopupMenuSection
             hscrollbar_policy: St.PolicyType.NEVER,
             vscrollbar_policy: St.PolicyType.AUTOMATIC,
             enable_mouse_scrolling: true,
-            x_expand: true,
+            x_expand: true
         } );
 
         if ( typeof this.scrollView.set_child === 'function' ) {
@@ -66,17 +68,38 @@ class VBoxAppletBtn extends PanelMenu.Button
         this._populateCancellable = null;
         this._markRunningCancellable = null;
         this._focusIdleId = null;
+        this._runningCheckIds = new Set();
+        this._pendingWindows = new Map();
+        this._windowCreatedId = null;
+        this._windowDestroyedId = null;
         this._populated = false;
         this._menuitems = [];
         this._noMatchItem = null;
 
+        let panelBox = new St.BoxLayout( {
+            style_class: 'panel-status-indicators-box vbox-applet-box'
+        } );
         let gicon = Gio.icon_new_for_string( path + '/icons/vbox-symbolic.svg' );
-        let icon = new St.Icon( { gicon: gicon, style_class: 'system-status-icon' } );
-        this.add_child( icon );
+        let icon = new St.Icon( {
+            gicon: gicon,
+            style_class: 'system-status-icon',
+            y_align: Clutter.ActorAlign.CENTER
+        } );
+        this._countLabel = new St.Label( {
+            text: '',
+            style_class: 'vbox-applet-count',
+            y_align: Clutter.ActorAlign.START,
+            visible: false
+        } );
+        panelBox.add_child( icon );
+        panelBox.add_child( this._countLabel );
+        this.add_child( panelBox );
 
         this._buildMenuLayout();
 
         this.menu.connect( 'open-state-changed', ( _menu, isOpen ) => this._onOpenStateChanged( isOpen ) );
+        this._windowCreatedId = global.display.connect( 'window-created', ( _display, mw ) => this._onWindowCreated( mw ) );
+        this._windowDestroyedId = global.window_manager.connect( 'destroy', ( _wm, actor ) => this._onWindowDestroyed( actor?.metaWindow ) );
         this.connect( 'destroy', this._cleanup.bind(this) );
 
         this._populateMenu();
@@ -87,7 +110,7 @@ class VBoxAppletBtn extends PanelMenu.Button
         this._searchClearIcon = new St.Icon( {
             icon_name: 'edit-clear-symbolic',
             style_class: 'popup-menu-icon',
-            visible: false,
+            visible: false
         } );
 
         this._searchEntry = new St.Entry( {
@@ -98,9 +121,9 @@ class VBoxAppletBtn extends PanelMenu.Button
             x_expand: true,
             primary_icon: new St.Icon( {
                 icon_name: 'edit-find-symbolic',
-                style_class: 'popup-menu-icon',
+                style_class: 'popup-menu-icon'
             } ),
-            secondary_icon: this._searchClearIcon,
+            secondary_icon: this._searchClearIcon
         } );
 
         this._searchEntry.clutter_text.connect( 'text-changed', () => this._onSearchChanged() );
@@ -112,7 +135,7 @@ class VBoxAppletBtn extends PanelMenu.Button
 
         this._searchItem = new PopupMenu.PopupBaseMenuItem( {
             reactive: false,
-            can_focus: false,
+            can_focus: false
         } );
         this._searchItem.remove_style_class_name( 'popup-inactive-menu-item' );
         this._searchItem.add_child( this._searchEntry );
@@ -139,8 +162,27 @@ class VBoxAppletBtn extends PanelMenu.Button
         this.menu.addMenuItem( menuitemStartVBox );
     }
 
-    _cleanup() {
+    _cleanup()
+    {
         this._destroyed = true;
+
+        if ( this._windowCreatedId ) {
+            global.display.disconnect( this._windowCreatedId );
+            this._windowCreatedId = null;
+        }
+
+        if ( this._windowDestroyedId ) {
+            global.window_manager.disconnect( this._windowDestroyedId );
+            this._windowDestroyedId = null;
+        }
+
+        for ( let [mw, ids] of this._pendingWindows ) {
+            mw.disconnect( ids.wmClassId );
+            mw.disconnect( ids.unmanagedId );
+        }
+        this._pendingWindows.clear();
+
+        this._clearRunningChecks();
 
         if ( this._focusIdleId ) {
             GLib.Source.remove( this._focusIdleId );
@@ -158,10 +200,103 @@ class VBoxAppletBtn extends PanelMenu.Button
 
         this._menuitems = [];
         this._noMatchItem = null;
+        this._countLabel = null;
         this._settings = null;
     }
 
-    _updateScrollMaxHeight() {
+    _updateRunningCount( count )
+    {
+        if ( this._destroyed || !this._countLabel ) {
+            return;
+        }
+
+        if ( count > 0 ) {
+            this._countLabel.set_text( String( count ) );
+            this._countLabel.visible = true;
+        }
+        else {
+            this._countLabel.set_text( '' );
+            this._countLabel.visible = false;
+        }
+    }
+
+    _clearRunningChecks() {
+        for ( let id of this._runningCheckIds ) {
+            GLib.Source.remove( id );
+        }
+        this._runningCheckIds.clear();
+    }
+
+    _scheduleRunningChecks( delaysSeconds )
+    {
+        if ( this._destroyed ) {
+            return;
+        }
+
+        this._clearRunningChecks();
+
+        for ( let delay of delaysSeconds ) {
+            let id = GLib.timeout_add_seconds( GLib.PRIORITY_DEFAULT, delay, () => {
+                this._runningCheckIds.delete( id );
+                this._markRunning();
+                return GLib.SOURCE_REMOVE;
+            } );
+            this._runningCheckIds.add( id );
+        }
+    }
+
+    _untrackPendingWindow( mw )
+    {
+        let ids = this._pendingWindows.get( mw );
+        if ( !ids ) {
+            return;
+        }
+        mw.disconnect( ids.wmClassId );
+        mw.disconnect( ids.unmanagedId );
+        this._pendingWindows.delete( mw );
+    }
+
+    _onWindowCreated( mw )
+    {
+        if ( this._destroyed || !mw ) {
+            return;
+        }
+
+        if ( this._isVBoxVMWindow( mw ) ) {
+            this._scheduleRunningChecks( [1] );
+            return;
+        }
+
+        if ( !mw.get_wm_class() && !this._pendingWindows.has( mw ) )
+        {
+            let wmClassId = mw.connect( 'notify::wm-class', () => {
+                this._untrackPendingWindow( mw );
+                if ( !this._destroyed && this._isVBoxVMWindow( mw ) ) {
+                    this._scheduleRunningChecks( [1] );
+                }
+            } );
+            let unmanagedId = mw.connect( 'unmanaged', () => {
+                this._untrackPendingWindow( mw );
+            } );
+            this._pendingWindows.set( mw, { wmClassId, unmanagedId } );
+        }
+    }
+
+    _onWindowDestroyed( mw )
+    {
+        if ( this._destroyed || !mw ) {
+            return;
+        }
+
+        this._untrackPendingWindow( mw );
+
+        if ( this._isVBoxVMWindow( mw ) ) {
+            this._scheduleRunningChecks( [1, 4] );
+        }
+    }
+
+    _updateScrollMaxHeight()
+    {
         let monitor = Main.layoutManager.findMonitorForActor( this )
             ?? Main.layoutManager.primaryMonitor;
         if ( !monitor ) {
@@ -173,12 +308,14 @@ class VBoxAppletBtn extends PanelMenu.Button
         this._vmSection.scrollView.set_style( `max-height: ${maxHeight}px;` );
     }
 
-    _onOpenStateChanged( isOpen ) {
+    _onOpenStateChanged( isOpen )
+    {
         if ( this._destroyed ) {
             return;
         }
 
-        if ( isOpen ) {
+        if ( isOpen )
+        {
             this._updateScrollMaxHeight();
 
             if ( this._populated ) {
@@ -189,7 +326,8 @@ class VBoxAppletBtn extends PanelMenu.Button
                 GLib.Source.remove( this._focusIdleId );
                 this._focusIdleId = null;
             }
-            if ( this._searchItem.visible ) {
+            if ( this._searchItem.visible )
+            {
                 this._focusIdleId = GLib.idle_add( GLib.PRIORITY_DEFAULT_IDLE, () => {
                     this._focusIdleId = null;
                     if ( !this._destroyed && this.menu.isOpen && this._searchItem.visible ) {
@@ -199,7 +337,8 @@ class VBoxAppletBtn extends PanelMenu.Button
                 } );
             }
         }
-        else {
+        else
+        {
             if ( this._focusIdleId ) {
                 GLib.Source.remove( this._focusIdleId );
                 this._focusIdleId = null;
@@ -217,7 +356,8 @@ class VBoxAppletBtn extends PanelMenu.Button
         this._filterVMs();
     }
 
-    _onSearchKeyPress( event ) {
+    _onSearchKeyPress( event )
+    {
         let symbol = event.get_key_symbol();
 
         if ( symbol === Clutter.KEY_Return || symbol === Clutter.KEY_KP_Enter ) {
@@ -242,7 +382,8 @@ class VBoxAppletBtn extends PanelMenu.Button
         return Clutter.EVENT_PROPAGATE;
     }
 
-    _filterVMs() {
+    _filterVMs()
+    {
         let query = this._searchEntry.get_text().trim().toLowerCase();
         let visibleCount = 0;
 
@@ -272,7 +413,7 @@ class VBoxAppletBtn extends PanelMenu.Button
             if ( cancellable?.is_cancelled() ) {
                 reject( new Gio.IOErrorEnum( {
                     code: Gio.IOErrorEnum.CANCELLED,
-                    message: 'Operation was cancelled',
+                    message: 'Operation was cancelled'
                 } ) );
                 return;
             }
@@ -310,7 +451,8 @@ class VBoxAppletBtn extends PanelMenu.Button
         } );
     }
 
-    _spawnAsync( argv ) {
+    _spawnAsync( argv )
+    {
         try {
             this._log( 'Spawn \'' + argv.join( ' ' ) + '\'' );
             Gio.Subprocess.new( argv, Gio.SubprocessFlags.NONE );
@@ -325,7 +467,8 @@ class VBoxAppletBtn extends PanelMenu.Button
         this._spawnAsync( ['virtualbox'] );
     }
 
-    async _startVM( name, id ) {
+    async _startVM( name, id )
+    {
         try {
             if ( await this._isVMRunning( id ) ) {
                 if ( !this._destroyed ) {
@@ -334,6 +477,7 @@ class VBoxAppletBtn extends PanelMenu.Button
             }
             else if ( !this._destroyed ) {
                 this._spawnAsync( ['vboxmanage', 'startvm', id] );
+                this._scheduleRunningChecks( [2, 5] );
             }
         }
         catch ( err ) {
@@ -437,7 +581,7 @@ class VBoxAppletBtn extends PanelMenu.Button
 
         this._noMatchItem = new PopupMenu.PopupMenuItem( 'No matching VMs', {
             reactive: false,
-            can_focus: false,
+            can_focus: false
         } );
         this._noMatchItem.visible = false;
         this._vmSection.addMenuItem( this._noMatchItem );
@@ -448,9 +592,7 @@ class VBoxAppletBtn extends PanelMenu.Button
 
         this._populated = true;
 
-        if ( this.menu.isOpen ) {
-            this._markRunning();
-        }
+        this._markRunning();
     }
 
     _log( text ) {
@@ -464,13 +606,13 @@ class VBoxAppletBtn extends PanelMenu.Button
         return this._searchInVMs( machines, id );
     }
 
-    async _getRunningVMs( cancellable = this._cancellable )
-    {
+    async _getRunningVMs( cancellable = this._cancellable ) {
         let vms = await this._execCommand( ['vboxmanage', 'list', 'runningvms'], cancellable );
         return this._parseVMList( vms );
     }
 
-    async _markRunning() {
+    async _markRunning()
+    {
         if ( this._destroyed ) {
             return;
         }
@@ -499,13 +641,16 @@ class VBoxAppletBtn extends PanelMenu.Button
             return;
         }
 
+        this._updateRunningCount( machines.length );
+
         for ( let i = 0; i < this._menuitems.length; i++ ) {
             let running = this._searchInVMs( machines, this._menuitems[i]._vmid );
             this._menuitems[i].setOrnament( running ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE );
         }
     }
 
-    _searchInVMs( machines, id ) {
+    _searchInVMs( machines, id )
+    {
         for ( let i = 0; i < machines.length; i++ ) {
             if ( machines[i].id === id ) {
                 return true;
@@ -514,7 +659,27 @@ class VBoxAppletBtn extends PanelMenu.Button
         return false;
     }
 
-    _matchesVMTitle( title, name ) {
+    _isVBoxVMWindow( mw )
+    {
+        if ( !mw ) {
+            return false;
+        }
+
+        let wmClass = ( mw.get_wm_class() || '' ).toLowerCase();
+        if ( wmClass === 'virtualbox manager' ) {
+            return false;
+        }
+
+        if ( wmClass ) {
+            return wmClass.includes( 'virtualbox' );
+        }
+
+        let title = mw.get_title();
+        return Boolean( title && title.toLowerCase().includes( 'virtualbox' ) );
+    }
+
+    _matchesVMTitle( title, name )
+    {
         if ( !title || !title.startsWith( name ) ) {
             return false;
         }
@@ -528,25 +693,12 @@ class VBoxAppletBtn extends PanelMenu.Button
         for ( let i = 0; i < actors.length; i++ )
         {
             let mw = actors[i]?.metaWindow;
-            if ( !mw ) {
+            if ( !this._isVBoxVMWindow( mw ) ) {
                 continue;
             }
 
             let title = mw.get_title();
-            if ( !title ) {
-                continue;
-            }
-
-            let wmClass = ( mw.get_wm_class() || '' ).toLowerCase();
-            if ( wmClass === 'virtualbox manager' ) {
-                continue;
-            }
-
-            let isVBoxWindow = wmClass
-                ? wmClass.includes( 'virtualbox' )
-                : title.toLowerCase().includes( 'virtualbox' );
-
-            if ( isVBoxWindow && this._matchesVMTitle( title, name ) ) {
+            if ( this._matchesVMTitle( title, name ) ) {
                 this._log( 'activate window: ' + title );
                 Main.activateWindow( mw );
                 return;

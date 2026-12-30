@@ -1,0 +1,14 @@
+#panel .panel-button .vbox-applet-box {
+    spacing: 0;
+}
+
+#panel .panel-button .vbox-applet-box > .system-status-icon {
+    margin-left: 2px;
+    margin-right: 2px;
+}
+
+#panel .panel-button .vbox-applet-count {
+    font-size: 0.72em;
+    font-weight: bold;
+    padding-top: 2px;
+}
