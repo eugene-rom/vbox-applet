@@ -1,6 +1,6 @@
 {
     "name": "VirtualBox applet",
-    "version": 21,
+    "version": 22,
     "description": "Provide menu to run VirtualBox machines and switch between running VMs",
     "settings-schema": "org.gnome.shell.extensions.vbox-applet",
     "gettext-domain": "gnome-shell-vbox-applet",
